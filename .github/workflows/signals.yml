@@ -2,6 +2,7 @@ name: signals
 on:
   schedule:
     - cron: "4,34 * * * *"
+    - cron: "20 3 * * 6"
   workflow_dispatch:
 permissions:
   contents: write
@@ -9,11 +10,11 @@ concurrency: signals
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Check the market
-        run: python3 bot.py ${{ github.event_name == 'workflow_dispatch' && 'report' || '' }}
+        run: python3 bot.py ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '20 3 * * 6') && 'report' || '' }}
         env:
           TWELVEDATA_KEY: ${{ secrets.TWELVEDATA_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
