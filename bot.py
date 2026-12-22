@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 # name, units in 1 lot, round-trip spread in price, decimals. Match units and spread to your broker.
 SYMBOLS = {
-    "XAU/USD": ("GOLD", 100, 0.30, 1),
+    "XAU/USD": ("GOLD", 100, 0.30, 0),
     "XAG/USD": ("SILVER", 5000, 0.03, 3),
     "WTI/USD": ("OIL", 1000, 0.04, 2),
     "XBR/USD": ("BRENT", 1000, 0.04, 2),
@@ -243,6 +243,7 @@ def lot_size(balance, risk_pct, distance, value):
 
 
 def message(symbol, interval, plan, side, atr, price, balance, risk_pct):
+    """The signal in the agreed shape, and a second message with lot, smallest balance and exit steps."""
     name, units, cost, d = SYMBOLS[symbol]
     risk = RULES[plan["rule"]][1] * atr
     value = units / price if symbol.startswith("USD/") else units  # dollars per 1.0 move of 1 lot
@@ -251,8 +252,9 @@ def message(symbol, interval, plan, side, atr, price, balance, risk_pct):
     split = 4 if plan["exit"] == "guard" else 3
     targets = "\n".join(f"TP {price + side * k * risk:.{d}f}" for k in EXITS[plan["exit"]][0])
     size = f"LOT {lot:.2f}" if lot else f"LOT: لا تدخل، أصغر لوت يتجاوز مخاطرة {risk_pct:g}%"
-    return (f"{KIND[interval]}\n{name} {'BUY' if side > 0 else 'SELL'} {price:.{d}f}\n\n"
-            f"SL {price - side * risk:.{d}f}\n\n{targets}\n\n{size}\n"
+    return (f"{name} {'BUY' if side > 0 else 'SELL'} {price:.{d}f}\n\n"
+            f"SL {price - side * risk:.{d}f}\n\n{targets}",
+            f"{KIND[interval]} {name}\n{size}\n"
             f"💰 أقل محفظة: {least:,}$ (لوت 0.01 بمخاطرة {risk_pct:g}%)\n"
             f"💰 لتقسيم الأهداف: {least * split:,}$ (لوت 0.0{split})\n\n" +
             ("بعد TP الأول: أغلق النصف وانقل الستوب إلى الدخول" if split == 4 else "أغلق الثلث عند كل TP"))
@@ -405,12 +407,13 @@ def check(state, symbol, interval, news, balance, risk_pct):
     if new and fresh and st.get("sent") != last:
         why = blocked(symbol, interval, news, state["_"], risk_pct)
         if not why:
-            text = message(symbol, interval, plan, *new, price, balance, risk_pct)
+            signal, text = message(symbol, interval, plan, *new, price, balance, risk_pct)
             if time.gmtime(time.time()).tm_wday >= 5 and symbol not in CRYPTO:
                 text += "\n\n⚠️ السوق مغلق الآن. قارن السعر عند الافتتاح قبل الدخول"
-            telegram(text + ("\n\n⚠️ لم أستطع فحص الأخبار" if news is None else ""))
+            telegram(signal)
             trades.append({"symbol": symbol, "interval": interval, "side": new[0], "entry": price,
                            "risk": stop * new[1], "exit": plan["exit"], "limit": limit, "opened": last})
+            telegram(text + ("\n\n⚠️ لم أستطع فحص الأخبار" if news is None else ""))
         st["sent"] = last
     print(symbol, interval, "signal", bool(new), "blocked:" if why else "", why or "", flush=True)
 
