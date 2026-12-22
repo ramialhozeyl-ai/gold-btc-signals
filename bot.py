@@ -20,29 +20,31 @@ SYMBOLS = {
     "USD/CHF": ("USDCHF", 100000, 0.00018, 5),
     "USD/CAD": ("USDCAD", 100000, 0.0002, 5),
 }
-STEP = {"5min": 300, "1h": 3600, "1day": 86400}
-FRESH = {"5min": 600, "1h": 3600, "1day": 4 * 3600}  # a signal older than this is not sent
-KIND = {"5min": "⚡ سكالب", "1h": "🕐 متوسطة", "1day": "📅 طويلة المدى"}
-# The free price plan (800 requests a day) covers two markets every 5 minutes, not more.
-MARKETS = [("XAU/USD", "5min"), ("BTC/USD", "5min")] + [(m, i) for i in ("1h", "1day") for m in SYMBOLS]
+STEP = {"15min": 900, "1h": 3600, "1day": 86400}
+FRESH = {"15min": 900, "1h": 3600, "1day": 4 * 3600}  # a signal older than this is not sent
+KIND = {"15min": "⚡ سكالب", "1h": "🕐 متوسطة", "1day": "📅 طويلة المدى"}
+# The free price plan allows 800 requests a day: five markets every 15 minutes use 480 of them.
+SCALP = ("XAU/USD", "BTC/USD", "EUR/USD", "GBP/USD", "USD/JPY")
+MARKETS = [(m, "15min") for m in SCALP] + [(m, i) for i in ("1h", "1day") for m in SYMBOLS]
 # rule: Arabic name, stop in ATR, candles until a forced exit
 RULES = {
     "pullback": ("ارتداد مع الترند", 1.5, 72),
     "breakout": ("اختراق", 2.0, 120),
     "reversal": ("انعكاس من التطرف", 2.0, 72),
     "trend": ("ترند طويل", 3.0, 240),
+    "opening": ("اختراق الافتتاح", 1.5, 32),  # 15-minute candles only
 }
 # exit: targets in R, part closed at each, whether the stop moves to entry after target 1
 EXITS = {
     "thirds": ((1, 2, 3), (1 / 3, 1 / 3, 1 / 3), False),
     "guard": ((0.7, 1.5, 3), (0.5, 0.25, 0.25), True),
 }
-BIG = {"5min": 600, "1h": 1200, "1day": 250}  # candles in the average that shows the larger trend
-PAGES = 4                   # history for the test: 4 x 5000 candles
+BIG = {"15min": 800, "1h": 1200, "1day": 250}  # candles in the average that shows the larger trend
+PAGES = {"15min": 8, "1h": 4, "1day": 4}  # history for the test, in pages of 5000 candles
 FOLDS = (0.4, 0.55, 0.7, 0.85, 1)  # choose on everything before each part, then judge on that part
-MIN_TRADES, MIN_T, MIN_GOOD = 30, 2.0, 3  # unseen trades, strength of the profit, winning parts out of 4
+MIN_TRADES, MIN_T, MIN_GOOD = 30, 2.5, 3  # unseen trades, strength of the profit, winning parts out of 4
 MIN_HIT = 60                # percent of unseen trades that must reach target 1
-LOOP = 50 * 60              # seconds one run keeps watching the 5-minute markets
+LOOP = 40 * 60              # seconds one run keeps watching the 15-minute markets
 NEWS_GAP = 30 * 60          # no signals this long before and after high-impact news
 DAY_LOSSES = 2              # after this many losing trades, no more signals that day
 WEEK_LOSS, MAX_FALL = 3, 10  # percent lost in 7 days, and from the peak, that stop new signals
@@ -51,6 +53,7 @@ WEEK, ZONE = 7 * 86400, ZoneInfo("Asia/Jerusalem")
 # One open trade per group, because these markets move together. Long-term trades are counted apart.
 GROUPS = [("XAU/USD", "XAG/USD"), ("WTI/USD", "XBR/USD"), ("BTC/USD", "ETH/USD"),
           ("EUR/USD", "GBP/USD", "AUD/USD", "USD/JPY", "USD/CHF", "USD/CAD")]
+OPENS = (ZoneInfo("Europe/London"), ZoneInfo("America/New_York"))
 CRYPTO = ("BTC/USD", "ETH/USD")
 STATE = Path(__file__).with_name("state.json")
 calls = []
@@ -104,6 +107,23 @@ def smooth(xs, alpha):
     return out
 
 
+def opening(bars):
+    """Per candle: 1 or -1 on the first close outside the range of 08:00-09:00 in London or New York, until noon."""
+    out = [0] * len(bars)
+    for zone in OPENS:
+        today = high = low = None
+        for i, (t, _, h, l, x) in enumerate(bars):
+            now = datetime.fromtimestamp(t, zone)
+            if now.weekday() >= 5:
+                continue
+            if now.hour == 8:
+                new = today != now.date()
+                today, high, low = now.date(), h if new else max(high, h), l if new else min(low, l)
+            elif today == now.date() and high and 12 > now.hour > 8 and (x > high or low > x):
+                out[i], high = (1 if x > high else -1), None
+    return out
+
+
 def signals(bars, rule):
     """Per candle: (side, atr) or None. Uses nothing later than that candle."""
     c = [b[4] for b in bars]
@@ -112,6 +132,7 @@ def signals(bars, rule):
     atr = smooth([max(b[2], p) - min(b[3], p) for b, p in zip(bars, prev)], 1 / 14)
     up = smooth([max(x - p, 0) for x, p in zip(c, prev)], 1 / 14)
     dn = smooth([max(p - x, 0) for x, p in zip(c, prev)], 1 / 14)
+    opens = opening(bars) if rule == "opening" else None
     out = [None] * len(bars)
     for i in range(250, len(bars)):
         _, o, h, l, x = bars[i]
@@ -129,6 +150,8 @@ def signals(bars, rule):
             sd = math.sqrt(sum((v - mid) ** 2 for v in last) / 20)
             buy = mid - 2 * sd > x and 30 > rsi
             sell = x > mid + 2 * sd and rsi > 70
+        elif rule == "opening":
+            buy, sell = opens[i] > 0, 0 > opens[i]
         else:
             was = e50[i - 1] > e200[i - 1]
             buy, sell = bull and not was, was and not bull
@@ -214,6 +237,8 @@ def study(symbol, interval, bars):
     """Walk forward: at each step pick the best plan using the past only, then trade it on the next part."""
     runs, n = [], len(bars)
     for rule, (_, stop, limit) in RULES.items():
+        if rule == "opening" and interval != "15min":
+            continue
         raw = signals(bars, rule)
         for tidy, sig in ((False, raw), (True, clean(symbol, interval, bars, raw))):
             for exit in EXITS:
@@ -269,7 +294,7 @@ def research(state):
         key, name = f"{symbol} {interval}", f"{SYMBOLS[symbol][0]} {interval}"
         state[key] = {"sent": old.get(key, {}).get("sent")}
         try:
-            bars = fetch(symbol, interval, PAGES)
+            bars = fetch(symbol, interval, PAGES[interval])
             plan = study(symbol, interval, bars)
         except Exception as e:
             failed += 1
@@ -441,7 +466,7 @@ def live(state):
         waiting = {(t["symbol"], t["interval"]) for t in meta["trades"] if not t.get("closed")}
         active = [m for m in MARKETS if m in waiting or state.get(f"{m[0]} {m[1]}", {}).get("plan", {}).get("ok")]
         for symbol, interval in active:
-            if interval != "5min" and hour == int(time.time() // 3600):
+            if interval != "15min" and hour == int(time.time() // 3600):
                 continue  # already checked this hour
             try:
                 check(state, symbol, interval, news, balance, risk_pct)
@@ -451,9 +476,9 @@ def live(state):
             STATE.write_text(json.dumps(state))
         hour = int(time.time() // 3600)
         STATE.write_text(json.dumps(state))
-        if time.time() > stop_at or not any(i == "5min" for _, i in active):
-            return failed  # nothing needs the 5-minute watch
-        time.sleep(300 - time.time() % 300 + 15)  # just after the next 5-minute candle closes
+        if time.time() > stop_at or not any(i == "15min" for _, i in active):
+            return failed  # nothing needs the 15-minute watch
+        time.sleep(900 - time.time() % 900 + 15)  # just after the next 15-minute candle closes
 
 
 if __name__ == "__main__":
