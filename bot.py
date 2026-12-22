@@ -20,9 +20,11 @@ SYMBOLS = {
     "USD/CHF": ("USDCHF", 100000, 0.00018, 5),
     "USD/CAD": ("USDCAD", 100000, 0.0002, 5),
 }
-STEP = {"5min": 300, "1h": 3600}
+STEP = {"5min": 300, "1h": 3600, "1day": 86400}
+FRESH = {"5min": 600, "1h": 3600, "1day": 4 * 3600}  # a signal older than this is not sent
+KIND = {"5min": "⚡ سكالب", "1h": "🕐 متوسطة", "1day": "📅 طويلة المدى"}
 # The free price plan (800 requests a day) covers two markets every 5 minutes, not more.
-MARKETS = [("XAU/USD", "5min"), ("BTC/USD", "5min")] + [(m, "1h") for m in SYMBOLS]
+MARKETS = [("XAU/USD", "5min"), ("BTC/USD", "5min")] + [(m, i) for i in ("1h", "1day") for m in SYMBOLS]
 # rule: Arabic name, stop in ATR, candles until a forced exit
 RULES = {
     "pullback": ("ارتداد مع الترند", 1.5, 72),
@@ -30,17 +32,26 @@ RULES = {
     "reversal": ("انعكاس من التطرف", 2.0, 72),
     "trend": ("ترند طويل", 3.0, 240),
 }
+# exit: targets in R, part closed at each, whether the stop moves to entry after target 1
+EXITS = {
+    "thirds": ((1, 2, 3), (1 / 3, 1 / 3, 1 / 3), False),
+    "guard": ((0.7, 1.5, 3), (0.5, 0.25, 0.25), True),
+}
+BIG = {"5min": 600, "1h": 1200, "1day": 250}  # candles in the average that shows the larger trend
 PAGES = 4                   # history for the test: 4 x 5000 candles
-TRAIN = 0.6                 # the rule is chosen on the first 60%, then judged on the rest
-MIN_TRADES, MIN_T = 30, 2.0
+FOLDS = (0.4, 0.55, 0.7, 0.85, 1)  # choose on everything before each part, then judge on that part
+MIN_TRADES, MIN_T, MIN_GOOD = 30, 2.0, 3  # unseen trades, strength of the profit, winning parts out of 4
 MIN_HIT = 60                # percent of unseen trades that must reach target 1
 LOOP = 50 * 60              # seconds one run keeps watching the 5-minute markets
 NEWS_GAP = 30 * 60          # no signals this long before and after high-impact news
 DAY_LOSSES = 2              # after this many losing trades, no more signals that day
+WEEK_LOSS, MAX_FALL = 3, 10  # percent lost in 7 days, and from the peak, that stop new signals
+MAX_OPEN = {False: 2, True: 1}  # open trades allowed: two short-term, one long-term
 WEEK, ZONE = 7 * 86400, ZoneInfo("Asia/Jerusalem")
-# One open trade per group, because these markets move together.
+# One open trade per group, because these markets move together. Long-term trades are counted apart.
 GROUPS = [("XAU/USD", "XAG/USD"), ("WTI/USD", "XBR/USD"), ("BTC/USD", "ETH/USD"),
           ("EUR/USD", "GBP/USD", "AUD/USD", "USD/JPY", "USD/CHF", "USD/CAD")]
+CRYPTO = ("BTC/USD", "ETH/USD")
 STATE = Path(__file__).with_name("state.json")
 calls = []
 
@@ -73,7 +84,7 @@ def fetch(symbol, interval, pages=1):
                 break  # no older history: use what we have
             raise
         for v in d["values"]:
-            t = timegm(time.strptime(v["datetime"], "%Y-%m-%d %H:%M:%S"))
+            t = timegm(time.strptime(v["datetime"][:19], "%Y-%m-%d %H:%M:%S" if ":" in v["datetime"] else "%Y-%m-%d"))
             found[t] = (t, *(float(v[k]) for k in ("open", "high", "low", "close")))
         end = d["values"][0]["datetime"]
         if 5000 > len(d["values"]):
@@ -126,29 +137,49 @@ def signals(bars, rule):
     return out
 
 
-def play(bars, i, side, entry, risk, limit, end):
-    """Follow one trade opened at the close of candle i: (targets_hit, result_in_R, last_candle) or None if open.
-    A third closes at each target and the stop never moves. If a candle touches both stop and target,
-    the stop counts first. A gap past the stop loses the full gap."""
-    hit, r = 0, 0.0
+def clean(symbol, interval, bars, sig):
+    """Drop signals against the larger trend, in dead or wild markets, and outside London and New York hours."""
+    c = [b[4] for b in bars]
+    big = smooth(c, 2 / (BIG[interval] + 1))
+    prev = [c[0]] + c[:-1]
+    atr = smooth([max(b[2], p) - min(b[3], p) for b, p in zip(bars, prev)], 1 / 14)
+    usual = smooth(atr, 1 / 200)
+    hours = interval != "1day" and symbol not in CRYPTO
+    out = [None] * len(sig)
+    for i in range(BIG[interval], len(sig)):
+        if sig[i] and sig[i][0] * (c[i] - big[i]) > 0 and 2 * usual[i] > atr[i] > 0.6 * usual[i]:
+            if not hours or 20 > time.gmtime(bars[i][0]).tm_hour >= 7:
+                out[i] = sig[i]
+    return out
+
+
+def play(bars, i, side, entry, risk, exit, limit, end):
+    """Follow one trade opened at the close of candle i: (targets_hit, result_in_R, last_candle, finished).
+    If a candle touches both stop and target, the stop counts first. A gap past the stop loses the full gap.
+    With a guarded exit, a candle that reaches target 1 and closes beyond entry counts as stopped at entry."""
+    targets, parts, guard = EXITS[exit]
+    hit, r, left = 0, 0.0, 1.0
     for j in range(i + 1, end):
         _, o, h, l, x = bars[j]
         worst, best = (l, h) if side > 0 else (h, l)
-        if -risk >= side * (worst - entry):
-            return hit, r - (3 - hit) / 3 * max(1, side * (entry - o) / risk), j
-        while 3 > hit and side * (best - entry) >= (hit + 1) * risk:
+        floor = 0 if guard and hit else -risk
+        if floor >= side * (worst - entry):
+            return hit, r + left * min(floor, side * (o - entry)) / risk, j, True
+        while 3 > hit and side * (best - entry) >= targets[hit] * risk:
+            r += parts[hit] * targets[hit]
+            left -= parts[hit]
             hit += 1
-            r += hit / 3
-        if hit == 3:
-            return hit, r, j
+        if hit == 3 or (guard and hit and 0 > side * (x - entry)):
+            return hit, r, j, True
         if j - i >= limit:
-            return hit, r + (3 - hit) / 3 * side * (x - entry) / risk, j
-    return None
+            return hit, r + left * side * (x - entry) / risk, j, True
+    return hit, r, end - 1, False
 
 
-def simulate(bars, sig, cost, stop, limit, start=0, end=None):
-    """One trade at a time. Returns finished trades as (targets_hit, result_in_R) and the last candle's new signal."""
-    end, trades, i = end or len(bars), [], start
+def simulate(bars, sig, cost, stop, exit, limit):
+    """One trade at a time. Returns finished trades as (targets_hit, result_in_R, first, last candle)
+    and the last candle's new signal."""
+    trades, i, end = [], 0, len(bars)
     while end > i:
         if not sig[i]:
             i += 1
@@ -156,11 +187,11 @@ def simulate(bars, sig, cost, stop, limit, start=0, end=None):
         if i == end - 1:
             return trades, sig[i]
         side, atr = sig[i]
-        done = play(bars, i, side, bars[i][4], stop * atr, limit, end)
-        if not done:
-            return trades, None  # trade still open
-        trades.append((done[0], done[1] - cost / (stop * atr)))
-        i = done[2] + 1
+        hit, r, last, finished = play(bars, i, side, bars[i][4], stop * atr, exit, limit, end)
+        if not finished:
+            return trades, None
+        trades.append((hit, r - cost / (stop * atr), i, last))
+        i = last + 1
     return trades, None
 
 
@@ -168,27 +199,42 @@ def summary(trades):
     n = len(trades)
     if 2 > n:
         return {"n": n, "avg": 0.0, "t": 0.0, "hit": [0, 0, 0]}
-    avg = sum(r for _, r in trades) / n
-    sd = math.sqrt(sum((r - avg) ** 2 for _, r in trades) / (n - 1))
+    avg = sum(r for _, r, *_ in trades) / n
+    sd = math.sqrt(sum((r - avg) ** 2 for _, r, *_ in trades) / (n - 1))
     return {"n": n, "avg": avg, "t": avg / sd * math.sqrt(n) if sd else 0.0,
-            "hit": [100 * sum(h >= k for h, _ in trades) / n for k in (1, 2, 3)]}
+            "hit": [100 * sum(h >= k for h, *_ in trades) / n for k in (1, 2, 3)]}
 
 
-def study(bars, cost):
-    """Pick the best rule on the older candles, then judge that one rule on the newer ones."""
-    cut, best = int(len(bars) * TRAIN), None
+def plan_signals(symbol, interval, bars, plan):
+    sig = signals(bars, plan["rule"])
+    return clean(symbol, interval, bars, sig) if plan["clean"] else sig
+
+
+def study(symbol, interval, bars):
+    """Walk forward: at each step pick the best plan using the past only, then trade it on the next part."""
+    runs, n = [], len(bars)
     for rule, (_, stop, limit) in RULES.items():
-        sig = signals(bars, rule)
-        train = summary(simulate(bars, sig, cost, stop, limit, 0, cut)[0])
-        if train["n"] >= MIN_TRADES and (best is None or train["t"] > best[1]["t"]):
-            best = (rule, train, sig)
-    if best is None:
-        return None
-    rule, train, sig = best
-    test = summary(simulate(bars, sig, cost, *RULES[rule][1:], cut)[0])
-    ok = train["avg"] > 0 and test["n"] >= MIN_TRADES and test["avg"] > 0 and test["t"] >= MIN_T
-    ok = ok and test["hit"][0] >= MIN_HIT
-    return {"rule": rule, "train": train["avg"], "test": test, "ok": ok}
+        raw = signals(bars, rule)
+        for tidy, sig in ((False, raw), (True, clean(symbol, interval, bars, raw))):
+            for exit in EXITS:
+                trades = simulate(bars, sig, SYMBOLS[symbol][2], stop, exit, limit)[0]
+                runs.append(({"rule": rule, "clean": tidy, "exit": exit}, trades))
+
+    def best(until):
+        past = [(summary([t for t in trades if until > t[3]]), plan, trades) for plan, trades in runs]
+        past = [p for p in past if p[0]["n"] >= MIN_TRADES and p[0]["t"] > 0]
+        return max(past, key=lambda p: p[0]["t"], default=None)
+
+    parts = []
+    for a, b in zip(FOLDS, FOLDS[1:]):
+        found = best(int(n * a))
+        parts.append([t for t in found[2] if int(n * b) > t[2] >= int(n * a)] if found else [])
+    test, final = summary(sum(parts, [])), best(n)
+    if not final:
+        return {"ok": False, "test": test, "good": 0}
+    good = sum(sum(t[1] for t in p) > 0 for p in parts)
+    ok = test["n"] >= MIN_TRADES and test["t"] >= MIN_T and test["hit"][0] >= MIN_HIT and good >= MIN_GOOD
+    return {**final[1], "ok": ok, "test": test, "good": good}
 
 
 def lot_size(balance, risk_pct, distance, value):
@@ -196,15 +242,20 @@ def lot_size(balance, risk_pct, distance, value):
     return math.floor(balance * risk_pct / 100 / (distance * value) * 100 + 1e-9) / 100
 
 
-def message(symbol, plan, side, atr, price, balance, risk_pct):
+def message(symbol, interval, plan, side, atr, price, balance, risk_pct):
     name, units, cost, d = SYMBOLS[symbol]
     risk = RULES[plan["rule"]][1] * atr
     value = units / price if symbol.startswith("USD/") else units  # dollars per 1.0 move of 1 lot
     lot = lot_size(balance, risk_pct, risk + cost, value)
-    targets = "\n".join(f"TP {price + side * k * risk:.{d}f}" for k in (1, 2, 3))
+    least = math.ceil((risk + cost) * value / risk_pct)  # balance at which 0.01 lot risks exactly risk_pct
+    split = 4 if plan["exit"] == "guard" else 3
+    targets = "\n".join(f"TP {price + side * k * risk:.{d}f}" for k in EXITS[plan["exit"]][0])
     size = f"LOT {lot:.2f}" if lot else f"LOT: لا تدخل، أصغر لوت يتجاوز مخاطرة {risk_pct:g}%"
-    return (f"{name} {'BUY' if side > 0 else 'SELL'} {price:.{d}f}\n\n"
-            f"SL {price - side * risk:.{d}f}\n\n{targets}\n\n{size}")
+    return (f"{KIND[interval]}\n{name} {'BUY' if side > 0 else 'SELL'} {price:.{d}f}\n\n"
+            f"SL {price - side * risk:.{d}f}\n\n{targets}\n\n{size}\n"
+            f"💰 أقل محفظة: {least:,}$ (لوت 0.01 بمخاطرة {risk_pct:g}%)\n"
+            f"💰 لتقسيم الأهداف: {least * split:,}$ (لوت 0.0{split})\n\n" +
+            ("بعد TP الأول: أغلق النصف وانقل الستوب إلى الدخول" if split == 4 else "أغلق الثلث عند كل TP"))
 
 
 def research(state):
@@ -217,24 +268,25 @@ def research(state):
         state[key] = {"sent": old.get(key, {}).get("sent")}
         try:
             bars = fetch(symbol, interval, PAGES)
-            plan = study(bars, SYMBOLS[symbol][2])
+            plan = study(symbol, interval, bars)
         except Exception as e:
             failed += 1
             print(key, "failed:", e, file=sys.stderr)
             lines.append(f"⚪ {name}: تعذّر جلب الأسعار")
             continue
         print(key, "candles", len(bars), json.dumps(plan))
-        if not plan:
-            lines.append(f"⚪ {name}: السجل قصير")
-            continue
         state[key]["plan"] = plan
         on += plan["ok"]
         s = plan["test"]
-        lines.append(f"{'✅' if plan['ok'] else '⛔'} {name}: {RULES[plan['rule']][0]}\n"
-                     f"   نجاح {s['hit'][0]:.0f}% | متوسط {s['avg']:+.2f}R | {s['n']} صفقة")
+        if s["n"]:
+            lines.append(f"{'✅' if plan['ok'] else '⛔'} {name}: نجاح {s['hit'][0]:.0f}% | {s['avg']:+.2f}R | "
+                         f"{s['n']} صفقة | {plan['good']}/4")
+        else:
+            lines.append(f"⛔ {name}: لا توجد طريقة رابحة")
     STATE.write_text(json.dumps(state))
     telegram(f"📊 نتيجة الاختبار: {on} من {len(MARKETS)} اجتازت\n\n" + "\n".join(lines) +
-             f"\n\nالإشارات تصل من ✅ فقط: نجاح {MIN_HIT}% أو أكثر مع ربح واضح.")
+             f"\n\nالإشارات تصل من ✅ فقط: نجاح {MIN_HIT}% أو أكثر، وربح واضح، "
+             f"و{MIN_GOOD} فترات رابحة من 4.")
     return failed == len(MARKETS)
 
 
@@ -253,16 +305,34 @@ def load_news():
         return None
 
 
-def blocked(symbol, news, trades):
+def fall(trades, since):
+    """Largest drop in R from the best point of the real record."""
+    total = top = worst = 0
+    for t in sorted((t for t in trades if t.get("closed", 0) > since), key=lambda t: t["closed"]):
+        total += t["r"]
+        top = max(top, total)
+        worst = max(worst, top - total)
+    return worst
+
+
+def blocked(symbol, interval, news, meta, risk_pct):
     """Why a signal must not be sent now, or None. Dollar news touches every market here."""
-    now = time.time()
+    now, trades = time.time(), meta["trades"]
     for t, currency, title in news or []:
         if NEWS_GAP >= abs(t - now) and (currency == "USD" or currency in symbol):
             return f"news {currency} {title}"
-    if sum(day(t["closed"]) == day(now) and 0 > t["r"] for t in trades if t.get("closed")) >= DAY_LOSSES:
+    closed = [t for t in trades if t.get("closed")]
+    if fall(trades, meta.get("since", 0)) * risk_pct >= MAX_FALL:
+        return "record fell too far"
+    if -sum(t["r"] for t in closed if t["closed"] > now - WEEK) * risk_pct >= WEEK_LOSS:
+        return "weekly loss limit"
+    if sum(day(t["closed"]) == day(now) and 0 > t["r"] for t in closed) >= DAY_LOSSES:
         return "daily loss limit"
-    group = next(g for g in GROUPS if symbol in g)
-    if any(t["symbol"] in group and not t.get("closed") for t in trades):
+    long = interval == "1day"
+    held = [t["symbol"] for t in trades if not t.get("closed") and (t["interval"] == "1day") == long]
+    if len(held) >= MAX_OPEN[long]:
+        return "enough open trades"
+    if any(m in held for m in next(g for g in GROUPS if symbol in g)):
         return "a trade is already open in this group"
     return None
 
@@ -275,10 +345,13 @@ def follow(bars, symbol, interval, trades):
         if t.get("closed") or (t["symbol"], t["interval"]) != (symbol, interval):
             continue
         if t["opened"] in times:
-            done = play(bars, times.index(t["opened"]), t["side"], t["entry"], t["risk"], t["limit"], len(bars))
-            if not done:
+            hit, r, end, finished = play(bars, times.index(t["opened"]), t["side"], t["entry"], t["risk"], t["exit"],
+                                         t["limit"], len(bars))
+            if not finished:
+                if hit and t["exit"] == "guard" and not t.get("told"):
+                    telegram(f"🎯 {name} وصل TP الأول\nأغلق النصف وانقل الستوب إلى {t['entry']:.{d}f}")
+                    t["told"] = True
                 continue
-            hit, r, end = done
         elif times[0] > t["opened"]:
             hit, r, end = 0, cost / t["risk"], len(bars) - 1  # too old to replay: counted as zero
         else:
@@ -321,27 +394,29 @@ def check(state, symbol, interval, news, balance, risk_pct):
     st, trades = state[f"{symbol} {interval}"], state["_"]["trades"]
     bars = fetch(symbol, interval)
     follow(bars, symbol, interval, trades)
-    plan, cost, step = st.get("plan"), SYMBOLS[symbol][2], STEP[interval]
+    plan, cost = st.get("plan"), SYMBOLS[symbol][2]
     if not plan or not plan["ok"]:
         return  # only here to finish an open trade
     _, stop, limit = RULES[plan["rule"]]
-    new = simulate(bars, signals(bars, plan["rule"]), cost, stop, limit)[1]
+    new = simulate(bars, plan_signals(symbol, interval, bars, plan), cost, stop, plan["exit"], limit)[1]
     last, price = bars[-1][0], bars[-1][4]
-    fresh = max(step, 600) > time.time() - (last + step)
+    fresh = FRESH[interval] > time.time() - (last + STEP[interval])
     why = None
     if new and fresh and st.get("sent") != last:
-        why = blocked(symbol, news, trades)
+        why = blocked(symbol, interval, news, state["_"], risk_pct)
         if not why:
-            text = message(symbol, plan, *new, price, balance, risk_pct)
+            text = message(symbol, interval, plan, *new, price, balance, risk_pct)
+            if time.gmtime(time.time()).tm_wday >= 5 and symbol not in CRYPTO:
+                text += "\n\n⚠️ السوق مغلق الآن. قارن السعر عند الافتتاح قبل الدخول"
             telegram(text + ("\n\n⚠️ لم أستطع فحص الأخبار" if news is None else ""))
             trades.append({"symbol": symbol, "interval": interval, "side": new[0], "entry": price,
-                           "risk": stop * new[1], "limit": limit, "opened": last})
+                           "risk": stop * new[1], "exit": plan["exit"], "limit": limit, "opened": last})
         st["sent"] = last
     print(symbol, interval, "signal", bool(new), "blocked:" if why else "", why or "", flush=True)
 
 
 def live(state):
-    balance, risk_pct = float(os.environ.get("BALANCE") or 1000), float(os.environ.get("RISK_PERCENT") or 1)
+    balance, risk_pct = float(os.environ.get("BALANCE") or 1000), float(os.environ.get("RISK_PERCENT") or 0.5)
     if not (balance > 0 and 100 >= risk_pct > 0):
         raise SystemExit("BALANCE must be above 0 and RISK_PERCENT between 0 and 100")
     failed = False
@@ -353,14 +428,18 @@ def live(state):
     while True:
         try:
             daily(meta, news)
+            halted = fall(meta["trades"], meta.get("since", 0)) * risk_pct >= MAX_FALL
+            if halted and not meta.get("halted"):
+                telegram(f"🛑 السجل الحقيقي نزل {MAX_FALL}%. أوقفت الصفقات الجديدة.\nراجع النتائج، ثم اضغط Run workflow للاستئناف.")
+            meta["halted"] = halted
         except Exception as e:
             failed = True
             print("daily failed:", e, file=sys.stderr, flush=True)
         waiting = {(t["symbol"], t["interval"]) for t in meta["trades"] if not t.get("closed")}
         active = [m for m in MARKETS if m in waiting or state.get(f"{m[0]} {m[1]}", {}).get("plan", {}).get("ok")]
         for symbol, interval in active:
-            if interval == "1h" and hour == int(time.time() // 3600):
-                continue  # this hourly candle was already checked
+            if interval != "5min" and hour == int(time.time() // 3600):
+                continue  # already checked this hour
             try:
                 check(state, symbol, interval, news, balance, risk_pct)
             except Exception as e:
@@ -376,4 +455,7 @@ def live(state):
 
 if __name__ == "__main__":
     saved = json.loads(STATE.read_text()) if STATE.exists() else {}
-    sys.exit(research(saved) if "report" in sys.argv else live(saved))
+    if "report" in sys.argv:  # a manual run retests everything and restarts the 10% limit
+        saved["_"] = {**saved.get("_", {}), "since": time.time()}
+        sys.exit(research(saved))
+    sys.exit(live(saved))
