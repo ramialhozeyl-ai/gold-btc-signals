@@ -30,6 +30,7 @@ SCALP = ("XAU/USD", "BTC/USD", "EUR/USD", "GBP/USD", "USD/JPY")
 MARKETS = [(m, "15min") for m in SCALP] + [(m, i) for i in ("1h", "4h", "1day") for m in SYMBOLS]
 # These three failed the test but came closest. Their signals are marked as paper trades and recorded apart.
 PAPER = [("XAU/USD", "1day"), ("BTC/USD", "1day"), ("USD/CHF", "1h")]
+TRIAL = [(m, "15min") for m in SCALP]  # every rule runs here at the same time, on paper, to compare them
 # rule: Arabic name, stop in ATR, candles until a forced exit
 RULES = {
     "pullback": ("ارتداد مع الترند", 1.5, 72),
@@ -59,7 +60,7 @@ GROUPS = [("XAU/USD", "XAG/USD"), ("WTI/USD", "XBR/USD"), ("BTC/USD", "ETH/USD")
           ("EUR/USD", "GBP/USD", "AUD/USD", "NZD/USD", "USD/JPY", "USD/CHF", "USD/CAD")]
 OPENS = (ZoneInfo("Europe/London"), ZoneInfo("America/New_York"))
 CRYPTO = ("BTC/USD", "ETH/USD")
-STATE = Path(__file__).with_name("state.json")
+STATE = Path(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") or Path(__file__).parent) / "state.json"
 calls = []
 
 
@@ -78,6 +79,7 @@ def fetch(symbol, interval, pages=1):
         if len(calls) >= 8:  # free plan: 8 requests a minute
             time.sleep(max(0, calls[-8] + 62 - time.time()))
         calls.append(time.time())
+        del calls[:-8]
         q = {"symbol": symbol, "interval": interval, "outputsize": 5000, "timezone": "UTC", "order": "asc"}
         if end:
             q["end_date"] = end
@@ -282,7 +284,8 @@ def lot_size(balance, risk_pct, distance, value):
 
 
 def message(symbol, interval, plan, side, atr, price, balance, risk_pct, code, until, paper=False):
-    """The signal in the agreed shape, and a second message with lot, smallest balance and exit steps."""
+    """The signal in the agreed shape, and a second message with lot, smallest balance and exit steps.
+    A paper signal is one message, marked at both ends."""
     name, units, cost, d = SYMBOLS[symbol]
     cost *= SLIP
     risk = RULES[plan["rule"]][1] * atr
@@ -294,8 +297,8 @@ def message(symbol, interval, plan, side, atr, price, balance, risk_pct, code, u
     size = f"LOT {lot:.2f}" if lot else f"LOT: لا تدخل، أصغر لوت يتجاوز مخاطرة {risk_pct:g}%"
     signal = f"{name} {'BUY' if side > 0 else 'SELL'} {price:.{d}f}\n\nSL {price - side * risk:.{d}f}\n\n{targets}"
     if paper:
-        return ("🧪 تجريبية، بدون مال حقيقي\n\n" + signal,
-                f"{code} | {KIND[interval]}\n🧪 هذا السوق لم يجتز الاختبار. تابع الصفقة فقط ولا تدخلها.")
+        return (f"🧪 تجريبية، بدون مال حقيقي\n\n{signal}\n\n{code} | {KIND[interval]} | {RULES[plan['rule']][0]}\n"
+                "لم تجتز الاختبار، فلا تدخلها بمال حقيقي."), ""
     return signal, (
         f"{code} | {KIND[interval]}\n{size}\n"
         f"💰 أقل محفظة: {least:,}$ (لوت 0.01 بمخاطرة {risk_pct:g}%)\n"
@@ -369,14 +372,15 @@ def fall(trades, since):
     return worst
 
 
-def blocked(symbol, interval, news, meta, risk_pct, paper=False):
+def blocked(symbol, interval, news, meta, risk_pct, paper=False, rule=None):
     """Why a signal must not be sent now, or None. Dollar news touches every market here."""
     now, trades = time.time(), [t for t in meta["trades"] if bool(t.get("paper")) == paper]
     for t, currency, title in news or []:
         if NEWS_GAP >= abs(t - now) and (currency == "USD" or currency in symbol):
             return f"news {currency} {title}"
-    if paper:  # the money limits do not apply, only one open trade per market
-        busy = any(not t.get("closed") and (t["symbol"], t["interval"]) == (symbol, interval) for t in trades)
+    if paper:  # the money limits do not apply, only one open trade per market and rule
+        mine = (symbol, interval, rule)
+        busy = any(not t.get("closed") and (t["symbol"], t["interval"], t.get("rule")) == mine for t in trades)
         return "a paper trade is already open here" if busy else None
     closed = [t for t in trades if t.get("closed")]
     if fall(trades, meta.get("since", 0)) * risk_pct >= MAX_FALL:
@@ -432,7 +436,7 @@ def record(trades, title):
 
 
 def daily(meta, news):
-    """Morning news list, plus the real record every Sunday. Sent once a day from 08:00."""
+    """Morning news and yesterday's paper result, plus the full records every Sunday. Sent once a day from 08:00."""
     now = datetime.fromtimestamp(time.time(), ZONE)
     today = now.strftime("%Y-%m-%d")
     if meta.get("brief") == today or 8 > now.hour:
@@ -442,7 +446,12 @@ def daily(meta, news):
                                        "\n".join(events) or "لا توجد أخبار قوية")
     if events:
         text += "\n\nلا إشارات قبل كل خبر وبعده بـ 30 دقيقة في الأسواق المرتبطة به."
+    trial = [t for t in meta["trades"] if t.get("closed") and t.get("paper")]
+    text += "\n\n" + record([t for t in trial if t["closed"] > time.time() - 86400], "🧪 تجريبي، آخر 24 ساعة")
     if now.weekday() == 6:
+        text += "\n\n🧪 السكالب حسب الطريقة، منذ البداية"
+        for rule in RULES:
+            text += "\n" + record([t for t in trial if (t["interval"], t.get("rule")) == ("15min", rule)], RULES[rule][0])
         for title, paper in (("📒 السجل الحقيقي", False), ("🧪 السجل التجريبي", True)):
             closed = [t for t in meta["trades"] if t.get("closed") and bool(t.get("paper")) == paper]
             text += (f"\n\n{title}\n" + record([t for t in closed if t["closed"] > time.time() - WEEK], "آخر 7 أيام") +
@@ -451,8 +460,11 @@ def daily(meta, news):
     meta["brief"] = today
 
 
-def usable(symbol, interval, plan):
-    return bool(plan and (plan["ok"] or ((symbol, interval) in PAPER and plan.get("rule"))))
+def plans(symbol, interval, plan):
+    """What runs on this market: the tested plan if it passed or is on paper, then every rule of the trial."""
+    use = plan and (plan["ok"] or ((symbol, interval) in PAPER and plan.get("rule")))
+    trial = RULES if (symbol, interval) in TRIAL else ()
+    return ([plan] if use else []) + [{"rule": r, "clean": True, "exit": "guard", "ok": False} for r in trial]
 
 
 def expire(trades):
@@ -467,35 +479,37 @@ def check(state, symbol, interval, news, balance, risk_pct):
     st, trades = state[f"{symbol} {interval}"], state["_"]["trades"]
     bars = fetch(symbol, interval)
     follow(bars, symbol, interval, trades)
-    plan, cost = st.get("plan"), SYMBOLS[symbol][2] * SLIP
-    if not usable(symbol, interval, plan):
-        return  # only here to finish an open trade
-    _, stop, limit = RULES[plan["rule"]]
-    new = simulate(bars, plan_signals(symbol, interval, bars, plan), cost, stop, plan["exit"], limit)[1]
-    last, price = bars[-1][0], bars[-1][4]
-    fresh = FRESH[interval] > time.time() - (last + STEP[interval])
-    why = None
-    if new and fresh and st.get("sent") != last:
-        paper, meta, until = not plan["ok"], state["_"], last + STEP[interval] + FRESH[interval]
-        why = blocked(symbol, interval, news, meta, risk_pct, paper)
+    last, price, cost = bars[-1][0], bars[-1][4], SYMBOLS[symbol][2] * SLIP
+    fresh, meta = FRESH[interval] > time.time() - (last + STEP[interval]), state["_"]
+    sent = st["sent"] = st["sent"] if isinstance(st.get("sent"), dict) else {}
+    for plan in plans(symbol, interval, st.get("plan")):
+        rule, paper = plan["rule"], not plan["ok"]
+        _, stop, limit = RULES[rule]
+        new = simulate(bars, plan_signals(symbol, interval, bars, plan), cost, stop, plan["exit"], limit)[1]
+        tag = f"{rule} {paper}"
+        if not new or not fresh or sent.get(tag) == last:
+            continue
+        why = blocked(symbol, interval, news, meta, risk_pct, paper, rule)
         if why:
             meta["rejected"] = meta.get("rejected", [])[-199:] + [[int(time.time()), symbol, interval, why]]
         else:
             meta["count"] = meta.get("count", 0) + 1
             code = f"{symbol.replace('USD', '').strip('/')}-{meta['count']:06d}"
+            until = last + STEP[interval] + FRESH[interval]
             signal, text = message(symbol, interval, plan, *new, price, balance, risk_pct, code, until, paper)
-            if time.gmtime(time.time()).tm_wday >= 5 and symbol not in CRYPTO:
-                text += "\n\n⚠️ السوق مغلق الآن. قارن السعر عند الافتتاح قبل الدخول"
             telegram(signal)
-            trades.append({"symbol": symbol, "interval": interval, "side": new[0], "entry": price,
+            trades.append({"symbol": symbol, "interval": interval, "side": new[0], "entry": price, "rule": rule,
                            "risk": stop * new[1], "exit": plan["exit"], "limit": limit, "opened": last,
                            "code": code, "until": until, "paper": paper})
+        sent[tag] = last
+        if not why and text:
+            if time.gmtime(time.time()).tm_wday >= 5 and symbol not in CRYPTO:
+                text += "\n\n⚠️ السوق مغلق الآن. قارن السعر عند الافتتاح قبل الدخول"
             telegram(text + ("\n\n⚠️ لم أستطع فحص الأخبار" if news is None else ""))
-        st["sent"] = last
-    print(symbol, interval, "signal", bool(new), "blocked:" if why else "", why or "", flush=True)
+        print(symbol, interval, rule, "paper" if paper else "real", "blocked: " + why if why else "sent", flush=True)
 
 
-def live(state):
+def live(state, watch=None):
     balance, risk_pct = float(os.environ.get("BALANCE") or 1000), float(os.environ.get("RISK_PERCENT") or 0.5)
     if not (balance > 0 and 100 >= risk_pct > 0):
         raise SystemExit("BALANCE must be above 0 and RISK_PERCENT between 0 and 100")
@@ -503,8 +517,8 @@ def live(state):
     if time.time() - state.get("_", {}).get("tested", 0) > WEEK:
         failed = research(state)
     meta = state["_"]
-    meta["trades"] = meta.get("trades", [])[-500:]
-    news, stop_at, hour = load_news(), time.time() + LOOP, None
+    meta["trades"] = meta.get("trades", [])[-3000:]
+    news, stop_at, hour = load_news(), time.time() + (watch or LOOP), None
     while True:
         try:
             daily(meta, news)
@@ -517,10 +531,11 @@ def live(state):
             failed = True
             print("daily failed:", e, file=sys.stderr, flush=True)
         waiting = {(t["symbol"], t["interval"]) for t in meta["trades"] if not t.get("closed")}
-        active = [m for m in MARKETS if m in waiting or usable(*m, state.get(f"{m[0]} {m[1]}", {}).get("plan"))]
+        active = [m for m in MARKETS if m in waiting or plans(*m, state.get(f"{m[0]} {m[1]}", {}).get("plan"))]
         for symbol, interval in active:
-            if interval != "15min" and hour == int(time.time() // 3600):
-                continue  # already checked this hour
+            this = int(time.time() // 3600)
+            if interval != "15min" and hour is not None and (this == hour or (interval == "1day" and this % 2)):
+                continue  # hourly markets once an hour, daily ones every second hour
             try:
                 check(state, symbol, interval, news, balance, risk_pct)
             except Exception as e:
@@ -534,8 +549,24 @@ def live(state):
         time.sleep(900 - time.time() % 900 + 15)  # just after the next 15-minute candle closes
 
 
+def load():
+    return json.loads(STATE.read_text()) if STATE.exists() else {}
+
+
+def forever():
+    """For a server that is always on."""
+    while True:
+        try:
+            live(load(), 6 * 3600)
+        except Exception as e:
+            print("live failed:", e, file=sys.stderr, flush=True)
+        time.sleep(60)
+
+
 if __name__ == "__main__":
-    saved = json.loads(STATE.read_text()) if STATE.exists() else {}
+    if "forever" in sys.argv:
+        forever()
+    saved = load()
     if "report" in sys.argv:  # a manual run retests everything and restarts the 10% limit
         saved["_"] = {**saved.get("_", {}), "since": time.time()}
         sys.exit(research(saved))
