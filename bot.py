@@ -16,16 +16,20 @@ SYMBOLS = {
     "EUR/USD": ("EURUSD", 100000, 0.00012, 5),
     "GBP/USD": ("GBPUSD", 100000, 0.00018, 5),
     "AUD/USD": ("AUDUSD", 100000, 0.00015, 5),
+    "NZD/USD": ("NZDUSD", 100000, 0.0002, 5),
     "USD/JPY": ("USDJPY", 100000, 0.015, 3),
     "USD/CHF": ("USDCHF", 100000, 0.00018, 5),
     "USD/CAD": ("USDCAD", 100000, 0.0002, 5),
 }
-STEP = {"15min": 900, "1h": 3600, "1day": 86400}
-FRESH = {"15min": 900, "1h": 3600, "1day": 4 * 3600}  # a signal older than this is not sent
-KIND = {"15min": "⚡ سكالب", "1h": "🕐 متوسطة", "1day": "📅 طويلة المدى"}
+SLIP = 1.5  # spread plus half a spread of slippage is charged to every trade
+STEP = {"15min": 900, "1h": 3600, "4h": 14400, "1day": 86400}
+FRESH = {"15min": 900, "1h": 3600, "4h": 3600, "1day": 4 * 3600}  # a signal older than this is not sent
+KIND = {"15min": "⚡ سكالب", "1h": "🕐 متوسطة", "4h": "🕓 4 ساعات", "1day": "📅 طويلة المدى"}
 # The free price plan allows 800 requests a day: five markets every 15 minutes use 480 of them.
 SCALP = ("XAU/USD", "BTC/USD", "EUR/USD", "GBP/USD", "USD/JPY")
-MARKETS = [(m, "15min") for m in SCALP] + [(m, i) for i in ("1h", "1day") for m in SYMBOLS]
+MARKETS = [(m, "15min") for m in SCALP] + [(m, i) for i in ("1h", "4h", "1day") for m in SYMBOLS]
+# These three failed the test but came closest. Their signals are marked as paper trades and recorded apart.
+PAPER = [("XAU/USD", "1day"), ("BTC/USD", "1day"), ("USD/CHF", "1h")]
 # rule: Arabic name, stop in ATR, candles until a forced exit
 RULES = {
     "pullback": ("ارتداد مع الترند", 1.5, 72),
@@ -39,12 +43,12 @@ EXITS = {
     "thirds": ((1, 2, 3), (1 / 3, 1 / 3, 1 / 3), False),
     "guard": ((0.7, 1.5, 3), (0.5, 0.25, 0.25), True),
 }
-BIG = {"15min": 800, "1h": 1200, "1day": 250}  # candles in the average that shows the larger trend
-PAGES = {"15min": 8, "1h": 4, "1day": 4}  # history for the test, in pages of 5000 candles
+BIG = {"15min": 800, "1h": 1200, "4h": 600, "1day": 250}  # candles in the average that shows the larger trend
+PAGES = {"15min": 8, "1h": 4, "4h": 4, "1day": 4}  # history for the test, in pages of 5000 candles
 FOLDS = (0.4, 0.55, 0.7, 0.85, 1)  # choose on everything before each part, then judge on that part
 MIN_TRADES, MIN_T, MIN_GOOD = 30, 2.5, 3  # unseen trades, strength of the profit, winning parts out of 4
 MIN_HIT = 60                # percent of unseen trades that must reach target 1
-LOOP = 40 * 60              # seconds one run keeps watching the 15-minute markets
+LOOP = 35 * 60              # seconds one run keeps watching the 15-minute markets
 NEWS_GAP = 30 * 60          # no signals this long before and after high-impact news
 DAY_LOSSES = 2              # after this many losing trades, no more signals that day
 WEEK_LOSS, MAX_FALL = 3, 10  # percent lost in 7 days, and from the peak, that stop new signals
@@ -52,7 +56,7 @@ MAX_OPEN = {False: 2, True: 1}  # open trades allowed: two short-term, one long-
 WEEK, ZONE = 7 * 86400, ZoneInfo("Asia/Jerusalem")
 # One open trade per group, because these markets move together. Long-term trades are counted apart.
 GROUPS = [("XAU/USD", "XAG/USD"), ("WTI/USD", "XBR/USD"), ("BTC/USD", "ETH/USD"),
-          ("EUR/USD", "GBP/USD", "AUD/USD", "USD/JPY", "USD/CHF", "USD/CAD")]
+          ("EUR/USD", "GBP/USD", "AUD/USD", "NZD/USD", "USD/JPY", "USD/CHF", "USD/CAD")]
 OPENS = (ZoneInfo("Europe/London"), ZoneInfo("America/New_York"))
 CRYPTO = ("BTC/USD", "ETH/USD")
 STATE = Path(__file__).with_name("state.json")
@@ -219,13 +223,23 @@ def simulate(bars, sig, cost, stop, exit, limit):
 
 
 def summary(trades):
+    """pf: money won for each unit lost. fall: deepest drop in R. streak: most losses in a row."""
     n = len(trades)
     if 2 > n:
-        return {"n": n, "avg": 0.0, "t": 0.0, "hit": [0, 0, 0]}
+        return {"n": n, "avg": 0.0, "t": 0.0, "hit": [0, 0, 0], "pf": 0.0, "fall": 0.0, "streak": 0}
+    total = top = deepest = run = streak = 0
+    for _, r, *_ in trades:
+        total += r
+        top = max(top, total)
+        deepest = max(deepest, top - total)
+        run = run + 1 if 0 > r else 0
+        streak = max(streak, run)
+    won = sum(r for _, r, *_ in trades if r > 0)
     avg = sum(r for _, r, *_ in trades) / n
     sd = math.sqrt(sum((r - avg) ** 2 for _, r, *_ in trades) / (n - 1))
     return {"n": n, "avg": avg, "t": avg / sd * math.sqrt(n) if sd else 0.0,
-            "hit": [100 * sum(h >= k for h, *_ in trades) / n for k in (1, 2, 3)]}
+            "hit": [100 * sum(h >= k for h, *_ in trades) / n for k in (1, 2, 3)],
+            "pf": won / (won - total) if won > total else 0.0, "fall": deepest, "streak": streak}
 
 
 def plan_signals(symbol, interval, bars, plan):
@@ -242,7 +256,7 @@ def study(symbol, interval, bars):
         raw = signals(bars, rule)
         for tidy, sig in ((False, raw), (True, clean(symbol, interval, bars, raw))):
             for exit in EXITS:
-                trades = simulate(bars, sig, SYMBOLS[symbol][2], stop, exit, limit)[0]
+                trades = simulate(bars, sig, SYMBOLS[symbol][2] * SLIP, stop, exit, limit)[0]
                 runs.append(({"rule": rule, "clean": tidy, "exit": exit}, trades))
 
     def best(until):
@@ -267,9 +281,10 @@ def lot_size(balance, risk_pct, distance, value):
     return math.floor(balance * risk_pct / 100 / (distance * value) * 100 + 1e-9) / 100
 
 
-def message(symbol, interval, plan, side, atr, price, balance, risk_pct):
+def message(symbol, interval, plan, side, atr, price, balance, risk_pct, code, until, paper=False):
     """The signal in the agreed shape, and a second message with lot, smallest balance and exit steps."""
     name, units, cost, d = SYMBOLS[symbol]
+    cost *= SLIP
     risk = RULES[plan["rule"]][1] * atr
     value = units / price if symbol.startswith("USD/") else units  # dollars per 1.0 move of 1 lot
     lot = lot_size(balance, risk_pct, risk + cost, value)
@@ -277,16 +292,21 @@ def message(symbol, interval, plan, side, atr, price, balance, risk_pct):
     split = 4 if plan["exit"] == "guard" else 3
     targets = "\n".join(f"TP {price + side * k * risk:.{d}f}" for k in EXITS[plan["exit"]][0])
     size = f"LOT {lot:.2f}" if lot else f"LOT: لا تدخل، أصغر لوت يتجاوز مخاطرة {risk_pct:g}%"
-    return (f"{name} {'BUY' if side > 0 else 'SELL'} {price:.{d}f}\n\n"
-            f"SL {price - side * risk:.{d}f}\n\n{targets}",
-            f"{KIND[interval]} {name}\n{size}\n"
-            f"💰 أقل محفظة: {least:,}$ (لوت 0.01 بمخاطرة {risk_pct:g}%)\n"
-            f"💰 لتقسيم الأهداف: {least * split:,}$ (لوت 0.0{split})\n\n" +
-            ("بعد TP الأول: أغلق النصف وانقل الستوب إلى الدخول" if split == 4 else "أغلق الثلث عند كل TP"))
+    signal = f"{name} {'BUY' if side > 0 else 'SELL'} {price:.{d}f}\n\nSL {price - side * risk:.{d}f}\n\n{targets}"
+    if paper:
+        return ("🧪 تجريبية، بدون مال حقيقي\n\n" + signal,
+                f"{code} | {KIND[interval]}\n🧪 هذا السوق لم يجتز الاختبار. تابع الصفقة فقط ولا تدخلها.")
+    return signal, (
+        f"{code} | {KIND[interval]}\n{size}\n"
+        f"💰 أقل محفظة: {least:,}$ (لوت 0.01 بمخاطرة {risk_pct:g}%)\n"
+        f"💰 لتقسيم الأهداف: {least * split:,}$ (لوت 0.0{split})\n\n"
+        f"⌛ صالحة حتى {datetime.fromtimestamp(until, ZONE):%H:%M}، "
+        f"ولا تدخل إذا ابتعد السعر أكثر من {risk / 4:.{max(d, 1)}f}\n" +
+        ("بعد TP الأول: أغلق النصف وانقل الستوب إلى الدخول" if split == 4 else "أغلق الثلث عند كل TP"))
 
 
 def research(state):
-    lines, failed, on = [], 0, 0
+    lines, more, missing, failed, on = [], [], [], 0, 0
     old = dict(state)
     state.clear()
     state["_"] = {**old.get("_", {}), "tested": time.time()}
@@ -299,21 +319,28 @@ def research(state):
         except Exception as e:
             failed += 1
             print(key, "failed:", e, file=sys.stderr)
-            lines.append(f"⚪ {name}: تعذّر جلب الأسعار")
+            missing.append(name)
             continue
         print(key, "candles", len(bars), json.dumps(plan))
         state[key]["plan"] = plan
         on += plan["ok"]
         s = plan["test"]
+        mark = "✅" if plan["ok"] else "🧪" if (symbol, interval) in PAPER else "⛔"
+        if mark != "⛔":
+            more.append(f"{mark} {name}: معامل الربح {s['pf']:.2f} | أكبر هبوط {s['fall']:.1f}R | "
+                        f"أطول خسائر متتالية {s['streak']}")
         if s["n"]:
-            lines.append(f"{'✅' if plan['ok'] else '⛔'} {name}: نجاح {s['hit'][0]:.0f}% | {s['avg']:+.2f}R | "
+            lines.append(f"{mark} {name}: نجاح {s['hit'][0]:.0f}% | {s['avg']:+.2f}R | "
                          f"{s['n']} صفقة | {plan['good']}/4")
         else:
             lines.append(f"⛔ {name}: لا توجد طريقة رابحة")
     STATE.write_text(json.dumps(state))
-    telegram(f"📊 نتيجة الاختبار: {on} من {len(MARKETS)} اجتازت\n\n" + "\n".join(lines) +
-             f"\n\nالإشارات تصل من ✅ فقط: نجاح {MIN_HIT}% أو أكثر، وربح واضح، "
-             f"و{MIN_GOOD} فترات رابحة من 4.")
+    for k in range(0, len(lines), 25):  # one Telegram message holds 4096 characters
+        head = f"📊 نتيجة الاختبار: {on} من {len(MARKETS)} اجتازت\n\n" if k == 0 else ""
+        telegram(head + "\n".join(lines[k:k + 25]))
+    telegram("🔎 تفاصيل\n\n" + "\n".join(more) + ("\n\n⚪ بدون أسعار: " + "، ".join(missing) if missing else "") +
+             f"\n\nصفقات حقيقية من ✅ فقط: نجاح {MIN_HIT}% أو أكثر، وربح واضح، و{MIN_GOOD} فترات رابحة من 4."
+             "\n🧪 صفقات للمتابعة فقط، بدون مال حقيقي.")
     return failed == len(MARKETS)
 
 
@@ -335,19 +362,22 @@ def load_news():
 def fall(trades, since):
     """Largest drop in R from the best point of the real record."""
     total = top = worst = 0
-    for t in sorted((t for t in trades if t.get("closed", 0) > since), key=lambda t: t["closed"]):
+    for t in sorted((t for t in trades if t.get("closed", 0) > since and not t.get("paper")), key=lambda t: t["closed"]):
         total += t["r"]
         top = max(top, total)
         worst = max(worst, top - total)
     return worst
 
 
-def blocked(symbol, interval, news, meta, risk_pct):
+def blocked(symbol, interval, news, meta, risk_pct, paper=False):
     """Why a signal must not be sent now, or None. Dollar news touches every market here."""
-    now, trades = time.time(), meta["trades"]
+    now, trades = time.time(), [t for t in meta["trades"] if bool(t.get("paper")) == paper]
     for t, currency, title in news or []:
         if NEWS_GAP >= abs(t - now) and (currency == "USD" or currency in symbol):
             return f"news {currency} {title}"
+    if paper:  # the money limits do not apply, only one open trade per market
+        busy = any(not t.get("closed") and (t["symbol"], t["interval"]) == (symbol, interval) for t in trades)
+        return "a paper trade is already open here" if busy else None
     closed = [t for t in trades if t.get("closed")]
     if fall(trades, meta.get("since", 0)) * risk_pct >= MAX_FALL:
         return "record fell too far"
@@ -367,16 +397,19 @@ def blocked(symbol, interval, news, meta, risk_pct):
 def follow(bars, symbol, interval, trades):
     """Close recorded trades that reached their end and report each result."""
     name, _, cost, d = SYMBOLS[symbol]
+    cost *= SLIP
     times = [b[0] for b in bars]
     for t in trades:
         if t.get("closed") or (t["symbol"], t["interval"]) != (symbol, interval):
             continue
+        tag = ("🧪 " if t.get("paper") else "") + t.get("code", "")
         if t["opened"] in times:
             hit, r, end, finished = play(bars, times.index(t["opened"]), t["side"], t["entry"], t["risk"], t["exit"],
                                          t["limit"], len(bars))
             if not finished:
                 if hit and t["exit"] == "guard" and not t.get("told"):
-                    telegram(f"🎯 {name} وصل TP الأول\nأغلق النصف وانقل الستوب إلى {t['entry']:.{d}f}")
+                    todo = f"أغلق النصف وانقل الستوب إلى {t['entry']:.{d}f}"
+                    telegram(f"🎯 {name} وصل TP الأول\n{tag}" + ("" if t.get("paper") else "\n" + todo))
                     t["told"] = True
                 continue
         elif times[0] > t["opened"]:
@@ -385,7 +418,7 @@ def follow(bars, symbol, interval, trades):
             continue
         r -= cost / t["risk"]
         what = "🎯 كل الأهداف" if hit == 3 else f"وصل هدف {hit} ثم أُغلقت" if hit else "أُغلقت بلا هدف"
-        telegram(f"{'✅' if r > 0 else '❌'} {name} {'BUY' if t['side'] > 0 else 'SELL'} {t['entry']:.{d}f}\n{what}\n"
+        telegram(f"{'✅' if r > 0 else '❌'} {name} {'BUY' if t['side'] > 0 else 'SELL'} {t['entry']:.{d}f}\n{tag}\n{what}\n"
                  f"النتيجة: {r:+.2f}R")
         t.update(closed=bars[end][0] + STEP[interval], hit=hit, r=r)
 
@@ -410,19 +443,32 @@ def daily(meta, news):
     if events:
         text += "\n\nلا إشارات قبل كل خبر وبعده بـ 30 دقيقة في الأسواق المرتبطة به."
     if now.weekday() == 6:
-        closed = [t for t in meta["trades"] if t.get("closed")]
-        text += ("\n\n📒 السجل الحقيقي\n" + record([t for t in closed if t["closed"] > time.time() - WEEK], "آخر 7 أيام") +
-                 "\n" + record(closed, "منذ البداية"))
+        for title, paper in (("📒 السجل الحقيقي", False), ("🧪 السجل التجريبي", True)):
+            closed = [t for t in meta["trades"] if t.get("closed") and bool(t.get("paper")) == paper]
+            text += (f"\n\n{title}\n" + record([t for t in closed if t["closed"] > time.time() - WEEK], "آخر 7 أيام") +
+                     "\n" + record(closed, "منذ البداية"))
     telegram(text)
     meta["brief"] = today
+
+
+def usable(symbol, interval, plan):
+    return bool(plan and (plan["ok"] or ((symbol, interval) in PAPER and plan.get("rule"))))
+
+
+def expire(trades):
+    """Say once that a signal is too old to enter. The recorded trade itself goes on."""
+    for t in trades:
+        if not (t.get("closed") or t.get("expired") or t.get("paper")) and time.time() > t.get("until", math.inf):
+            telegram(f"⌛ {t['code']} انتهت مدة الدخول.\nإذا لم تدخل بعد، فلا تدخل الآن.")
+            t["expired"] = True
 
 
 def check(state, symbol, interval, news, balance, risk_pct):
     st, trades = state[f"{symbol} {interval}"], state["_"]["trades"]
     bars = fetch(symbol, interval)
     follow(bars, symbol, interval, trades)
-    plan, cost = st.get("plan"), SYMBOLS[symbol][2]
-    if not plan or not plan["ok"]:
+    plan, cost = st.get("plan"), SYMBOLS[symbol][2] * SLIP
+    if not usable(symbol, interval, plan):
         return  # only here to finish an open trade
     _, stop, limit = RULES[plan["rule"]]
     new = simulate(bars, plan_signals(symbol, interval, bars, plan), cost, stop, plan["exit"], limit)[1]
@@ -430,14 +476,20 @@ def check(state, symbol, interval, news, balance, risk_pct):
     fresh = FRESH[interval] > time.time() - (last + STEP[interval])
     why = None
     if new and fresh and st.get("sent") != last:
-        why = blocked(symbol, interval, news, state["_"], risk_pct)
-        if not why:
-            signal, text = message(symbol, interval, plan, *new, price, balance, risk_pct)
+        paper, meta, until = not plan["ok"], state["_"], last + STEP[interval] + FRESH[interval]
+        why = blocked(symbol, interval, news, meta, risk_pct, paper)
+        if why:
+            meta["rejected"] = meta.get("rejected", [])[-199:] + [[int(time.time()), symbol, interval, why]]
+        else:
+            meta["count"] = meta.get("count", 0) + 1
+            code = f"{symbol.replace('USD', '').strip('/')}-{meta['count']:06d}"
+            signal, text = message(symbol, interval, plan, *new, price, balance, risk_pct, code, until, paper)
             if time.gmtime(time.time()).tm_wday >= 5 and symbol not in CRYPTO:
                 text += "\n\n⚠️ السوق مغلق الآن. قارن السعر عند الافتتاح قبل الدخول"
             telegram(signal)
             trades.append({"symbol": symbol, "interval": interval, "side": new[0], "entry": price,
-                           "risk": stop * new[1], "exit": plan["exit"], "limit": limit, "opened": last})
+                           "risk": stop * new[1], "exit": plan["exit"], "limit": limit, "opened": last,
+                           "code": code, "until": until, "paper": paper})
             telegram(text + ("\n\n⚠️ لم أستطع فحص الأخبار" if news is None else ""))
         st["sent"] = last
     print(symbol, interval, "signal", bool(new), "blocked:" if why else "", why or "", flush=True)
@@ -460,11 +512,12 @@ def live(state):
             if halted and not meta.get("halted"):
                 telegram(f"🛑 السجل الحقيقي نزل {MAX_FALL}%. أوقفت الصفقات الجديدة.\nراجع النتائج، ثم اضغط Run workflow للاستئناف.")
             meta["halted"] = halted
+            expire(meta["trades"])
         except Exception as e:
             failed = True
             print("daily failed:", e, file=sys.stderr, flush=True)
         waiting = {(t["symbol"], t["interval"]) for t in meta["trades"] if not t.get("closed")}
-        active = [m for m in MARKETS if m in waiting or state.get(f"{m[0]} {m[1]}", {}).get("plan", {}).get("ok")]
+        active = [m for m in MARKETS if m in waiting or usable(*m, state.get(f"{m[0]} {m[1]}", {}).get("plan"))]
         for symbol, interval in active:
             if interval != "15min" and hour == int(time.time() // 3600):
                 continue  # already checked this hour
